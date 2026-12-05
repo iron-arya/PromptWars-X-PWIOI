@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --cr-bg: #090b0a;
+    --cr-bg-elevated: #111512;
+    --cr-panel: #171c18;
+    --cr-text: #f0f0e8;
+    --cr-muted: #929a91;
+    --cr-yellow: #d8ff45;
+    --cr-orange: #ff7048;
+    --cr-border: #303830;
+  }
+
+  html,
+  body {
+    overflow-x: hidden;
+    background-color: var(--cr-bg);
+    color: var(--cr-text);
+    font-family: "Inter", "Space Grotesk", -apple-system, BlinkMacSystemFont,
+      "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular,
+      Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.cr-plotting-grid {
+  background-color: #090b0a;
+  background-image:
+    linear-gradient(to right, rgba(240, 240, 232, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(240, 240, 232, 0.035) 1px, transparent 1px),
+    linear-gradient(
+      to bottom,
+      rgba(216, 255, 69, 0.015) 50%,
+      transparent 50%
+    );
+  background-size: 36px 36px, 36px 36px, 100% 4px;
+}
+
+.cr-eliminated-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(146, 154, 145, 0.09),
+    rgba(146, 154, 145, 0.09) 3px,
+    transparent 3px,
+    transparent 8px
+  );
+}
+
+@keyframes transmissionEnter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-transmission {
+  animation: transmissionEnter 220ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-transmission {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
