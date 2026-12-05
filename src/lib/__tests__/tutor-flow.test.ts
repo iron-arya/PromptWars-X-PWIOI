@@ -608,7 +608,6 @@ describe("MindTrace AI Tutoring Flow & State Machine (Tests 1-13)", () => {
     const transientRecover: GenerateRawFn = vi
       .fn()
       .mockRejectedValueOnce(err503)
-      .mockRejectedValueOnce(err503)
       .mockResolvedValueOnce(
         JSON.stringify(
           makeEval({
@@ -626,21 +625,14 @@ describe("MindTrace AI Tutoring Flow & State Machine (Tests 1-13)", () => {
       retryDelayMs: 0,
     });
     expect(recovered.evaluation.classification).toBe("incorrect");
-    expect(transientRecover).toHaveBeenCalledTimes(3);
+    expect(transientRecover).toHaveBeenCalledTimes(2);
 
     const failover: GenerateRawFn = vi
       .fn()
       .mockRejectedValueOnce(err503)
       .mockRejectedValueOnce(err503)
-      .mockRejectedValueOnce(err503)
       .mockResolvedValueOnce(
-        JSON.stringify(
-          makeEval({
-            classification: "incorrect",
-            hint_strategy: "hint_1",
-            hint_text: "Hint 1: Identify the first midpoint.",
-          })
-        )
+        JSON.stringify(makeEval({ classification: "incorrect", hint_strategy: "hint_1" }))
       );
     const failoverResult = await evaluateAttemptWithGemini({
       state: initial,
@@ -649,7 +641,7 @@ describe("MindTrace AI Tutoring Flow & State Machine (Tests 1-13)", () => {
       retryDelayMs: 0,
     });
     expect(failoverResult.model).toBe("gemini-3.5-flash-lite");
-    expect(failover).toHaveBeenCalledTimes(4);
+    expect(failover).toHaveBeenCalledTimes(3);
 
     // 12f. Error sanitizer redacts API keys before server logging
     const sanitized = sanitizeProviderErrorMessage(
@@ -667,7 +659,7 @@ describe("MindTrace AI Tutoring Flow & State Machine (Tests 1-13)", () => {
         message: "Low is 0, high is 8",
         state: initial,
       }),
-      { generateRaw: slowProvider, timeoutMs: 25 }
+      { generateRaw: slowProvider, timeoutMs: 25, totalTimeoutMs: 25 }
     );
     expect(timeoutRes.status).toBe(200);
     if (!("state" in timeoutRes.body)) throw new Error("Expected state");

@@ -1,5 +1,4 @@
 import { request as httpsRequest } from "node:https";
-import { Type, type Schema } from "@google/genai";
 import { AIModelEvaluationSchema } from "@/lib/schemas";
 import {
   buildEvaluationUserPrompt,
@@ -10,9 +9,28 @@ import type { AIModelEvaluation, TutorRunState } from "@/types/tutor";
 export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 // Verified against the configured project key on 2026-12-05.
 export const DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite";
-export const GEMINI_TIMEOUT_MS = 18000;
+export const DEFAULT_GEMINI_TOTAL_TIMEOUT_MS = 30_000;
+export const DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS = 12_000;
 export const DEFAULT_RETRY_DELAY_MS = 450;
-const MAX_TRANSIENT_ATTEMPTS = 3;
+const MAX_RETRY_DELAY_MS = 1_000;
+const MAX_PROVIDER_CALLS = 3;
+const MIN_ATTEMPT_BUDGET_MS = 250;
+
+function readPositiveIntegerEnv(name: string, defaultValue: number): number {
+  const value = Number(process.env[name]);
+  return Number.isSafeInteger(value) && value > 0 ? value : defaultValue;
+}
+
+export const GEMINI_TOTAL_TIMEOUT_MS = readPositiveIntegerEnv(
+  "GEMINI_TOTAL_TIMEOUT_MS",
+  DEFAULT_GEMINI_TOTAL_TIMEOUT_MS
+);
+export const GEMINI_ATTEMPT_TIMEOUT_MS = readPositiveIntegerEnv(
+  "GEMINI_ATTEMPT_TIMEOUT_MS",
+  DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS
+);
+// Kept as an alias for existing route tests and callers that set a per-attempt timeout.
+export const GEMINI_TIMEOUT_MS = GEMINI_ATTEMPT_TIMEOUT_MS;
 
 export type GeminiFailureKind =
   | "missing_api_key"
@@ -90,11 +108,20 @@ export function isGeminiConfigured(): boolean {
   return Boolean(key && key.length > 0 && key !== "your_gemini_api_key_here");
 }
 
-const RESPONSE_SCHEMA: Schema = {
-  type: Type.OBJECT,
+type GeminiSchema = {
+  type: "OBJECT" | "STRING" | "BOOLEAN" | "ARRAY";
+  properties?: Record<string, GeminiSchema>;
+  required?: readonly string[];
+  enum?: readonly string[];
+  items?: GeminiSchema;
+  nullable?: boolean;
+};
+
+const RESPONSE_SCHEMA: GeminiSchema = {
+  type: "OBJECT",
   properties: {
     classification: {
-      type: Type.STRING,
+      type: "STRING",
       enum: [
         "correct",
         "partially_correct",
@@ -106,19 +133,19 @@ const RESPONSE_SCHEMA: Schema = {
         "unsupported",
       ],
     },
-    is_correct: { type: Type.BOOLEAN },
+    is_correct: { type: "BOOLEAN" },
     evidence: {
-      type: Type.OBJECT,
+      type: "OBJECT",
       properties: {
-        initial_bounds: { type: Type.BOOLEAN },
-        mid_calculation: { type: Type.BOOLEAN },
-        mid_elements: { type: Type.BOOLEAN },
-        boundary_updates: { type: Type.BOOLEAN },
-        final_index: { type: Type.BOOLEAN },
-        inspection_count: { type: Type.BOOLEAN },
-        sorted_input_reasoning: { type: Type.BOOLEAN },
-        half_elimination_reasoning: { type: Type.BOOLEAN },
-        termination_reasoning: { type: Type.BOOLEAN },
+        initial_bounds: { type: "BOOLEAN" },
+        mid_calculation: { type: "BOOLEAN" },
+        mid_elements: { type: "BOOLEAN" },
+        boundary_updates: { type: "BOOLEAN" },
+        final_index: { type: "BOOLEAN" },
+        inspection_count: { type: "BOOLEAN" },
+        sorted_input_reasoning: { type: "BOOLEAN" },
+        half_elimination_reasoning: { type: "BOOLEAN" },
+        termination_reasoning: { type: "BOOLEAN" },
       },
       required: [
         "initial_bounds",
@@ -132,19 +159,19 @@ const RESPONSE_SCHEMA: Schema = {
         "termination_reasoning",
       ],
     },
-    misconception: { type: Type.STRING, nullable: true },
+    misconception: { type: "STRING", nullable: true },
     missing_requirements: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
+      type: "ARRAY",
+      items: { type: "STRING" },
     },
     hint_strategy: {
-      type: Type.STRING,
+      type: "STRING",
       enum: ["none", "hint_1", "hint_2", "clarification", "redirect", "solution"],
     },
-    hint_text: { type: Type.STRING },
-    clarifying_question: { type: Type.STRING },
-    summary_reason: { type: Type.STRING },
-    next_step: { type: Type.STRING },
+    hint_text: { type: "STRING" },
+    clarifying_question: { type: "STRING" },
+    summary_reason: { type: "STRING" },
+    next_step: { type: "STRING" },
   },
   required: [
     "classification",
@@ -261,6 +288,7 @@ export function classifyProviderError(err: unknown): GeminiProviderError {
   }
 
   if (
+    statusCode === 408 ||
     lower.includes("abort") ||
     lower.includes("timeout") ||
     lower.includes("timed out")
@@ -274,7 +302,11 @@ export function classifyProviderError(err: unknown): GeminiProviderError {
 
   if (
     lower.includes("enotfound") ||
+    lower.includes("eai_again") ||
+    lower.includes("econnreset") ||
+    lower.includes("etimedout") ||
     lower.includes("econnrefused") ||
+    lower.includes("socket hang up") ||
     lower.includes("network") ||
     lower.includes("fetch failed")
   ) {
@@ -299,21 +331,74 @@ export type GenerateRawFn = (params: {
   signal: AbortSignal;
 }) => Promise<string | undefined>;
 
+export interface GeminiHttpRequest {
+  model: string;
+  apiKey: string;
+  body: string;
+  signal: AbortSignal;
+}
+
+export interface GeminiHttpResponse {
+  status: number;
+  body: string;
+}
+
+/** Injectable HTTP boundary for deterministic retry and transport tests. */
+export type GeminiHttpTransport = (
+  request: GeminiHttpRequest
+) => Promise<GeminiHttpResponse>;
+
+const MAX_GEMINI_RESPONSE_BYTES = 1_000_000;
+
+const defaultGeminiHttpTransport: GeminiHttpTransport = (params) =>
+  new Promise((resolve, reject) => {
+    const requestBody = params.body;
+    const request = httpsRequest(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(requestBody),
+          "x-goog-api-key": params.apiKey,
+        },
+        signal: params.signal,
+      },
+      (response) => {
+        let body = "";
+        let responseBytes = 0;
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => {
+          responseBytes += Buffer.byteLength(chunk);
+          if (responseBytes > MAX_GEMINI_RESPONSE_BYTES) {
+            request.destroy(new Error("Gemini response exceeded 1 MB."));
+            return;
+          }
+          body += chunk;
+        });
+        response.on("end", () => {
+          resolve({ status: response.statusCode ?? 500, body });
+        });
+      }
+    );
+    request.on("error", reject);
+    request.end(requestBody);
+  });
+
 async function defaultGenerateRaw(params: {
   model: string;
   systemInstruction: string;
   userPrompt: string;
   signal: AbortSignal;
-}): Promise<string | undefined> {
+}, transport: GeminiHttpTransport = defaultGeminiHttpTransport): Promise<string | undefined> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  if (!apiKey && transport === defaultGeminiHttpTransport) {
     throw new GeminiProviderError(
       "missing_api_key",
       "GEMINI_API_KEY is not configured."
     );
   }
 
-  // Use Node HTTPS so this service controls timeouts, backoff, and failover.
   const requestBody = JSON.stringify({
     systemInstruction: { parts: [{ text: params.systemInstruction }] },
     contents: [{ role: "user", parts: [{ text: params.userPrompt }] }],
@@ -324,37 +409,12 @@ async function defaultGenerateRaw(params: {
     },
   });
 
-  const result = await new Promise<{ status: number; body: string }>(
-    (resolve, reject) => {
-      const request = httpsRequest(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent`,
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "content-length": Buffer.byteLength(requestBody),
-            "x-goog-api-key": apiKey,
-          },
-          signal: params.signal,
-        },
-        (response) => {
-          let body = "";
-          response.setEncoding("utf8");
-          response.on("data", (chunk: string) => {
-            body += chunk;
-            if (body.length > 1_000_000) {
-              request.destroy(new Error("Gemini response exceeded 1 MB."));
-            }
-          });
-          response.on("end", () => {
-            resolve({ status: response.statusCode ?? 500, body });
-          });
-        }
-      );
-      request.on("error", reject);
-      request.end(requestBody);
-    }
-  );
+  const result = await transport({
+    model: params.model,
+    apiKey: apiKey ?? "",
+    body: requestBody,
+    signal: params.signal,
+  });
 
   let data: unknown;
   try {
@@ -415,6 +475,40 @@ function waitMs(ms: number): Promise<void> {
 export interface GeminiEvaluationResult {
   evaluation: AIModelEvaluation;
   model: string;
+  providerCalls: number;
+  retries: number;
+  failovers: number;
+}
+
+function isRetryablePrimaryError(error: GeminiProviderError): boolean {
+  if (error.kind === "network_error") {
+    return !/enotfound|eai_noname|certificate|hostname mismatch/i.test(
+      error.diagnosticMessage
+    );
+  }
+  return error.kind === "service_unavailable";
+}
+
+function mayUseAlternative(error: GeminiProviderError): boolean {
+  if (error.kind === "rate_limited") {
+    // Quota exhaustion is generally project-wide; switching models won't help.
+    return !/quota|resource_exhausted|generate_content_free_tier_requests limit:\s*0/i.test(
+      error.diagnosticMessage
+    );
+  }
+  return [
+    "service_unavailable",
+    "model_unavailable",
+    "rate_limited",
+    "timeout",
+    "network_error",
+    "invalid_json",
+  ].includes(error.kind);
+}
+
+function retryDelay(baseMs: number, retry: number, random: () => number): number {
+  const exponential = Math.min(MAX_RETRY_DELAY_MS, baseMs * 2 ** retry);
+  return Math.round(exponential * (0.5 + random()));
 }
 
 /**
@@ -426,13 +520,18 @@ export async function evaluateAttemptWithGemini(params: {
   state: TutorRunState;
   learnerMessage: string;
   generateRaw?: GenerateRawFn;
+  transport?: GeminiHttpTransport;
   timeoutMs?: number;
+  totalTimeoutMs?: number;
   retryDelayMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
 }): Promise<GeminiEvaluationResult> {
   const model = getConfiguredGeminiModel();
   const fallbackModel = getFallbackGeminiModel();
 
-  if (!params.generateRaw && !isGeminiConfigured()) {
+  if (!params.generateRaw && !params.transport && !isGeminiConfigured()) {
     throw new GeminiProviderError(
       "missing_api_key",
       "GEMINI_API_KEY is not configured on the server."
@@ -444,105 +543,74 @@ export async function evaluateAttemptWithGemini(params: {
     state: params.state,
     learnerMessage: params.learnerMessage,
   });
-  const generate = params.generateRaw ?? defaultGenerateRaw;
-  const timeoutMs = params.timeoutMs ?? GEMINI_TIMEOUT_MS;
+  const generate = params.generateRaw ?? ((request) => defaultGenerateRaw(request, params.transport));
+  const attemptTimeoutMs = params.timeoutMs ?? GEMINI_ATTEMPT_TIMEOUT_MS;
+  const totalTimeoutMs = params.totalTimeoutMs ?? GEMINI_TOTAL_TIMEOUT_MS;
   const retryDelayMs = params.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
-
-  const models = [...new Set([model, fallbackModel])];
+  const now = params.now ?? (() => performance.now());
+  const sleep = params.sleep ?? waitMs;
+  const random = params.random ?? Math.random;
+  const deadline = now() + totalTimeoutMs;
+  const models = model === fallbackModel ? [model] : [model, fallbackModel];
   let lastError: GeminiProviderError | undefined;
+  let providerCalls = 0;
+  let retries = 0;
+  let failovers = 0;
+  let retryPrimary = false;
+  let modelIndex = 0;
+  let repairPrompt = false;
 
-  for (const [modelIndex, candidateModel] of models.entries()) {
-    let repairAttempted = false;
-    const attempts = modelIndex === 0 ? MAX_TRANSIENT_ATTEMPTS : 2;
-
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const prompt = repairAttempted
-        ? `${baseUserPrompt}\n\nIMPORTANT: Your previous response was not valid JSON matching the schema. Return ONLY a strictly valid JSON object with all required fields.`
-        : baseUserPrompt;
-
-      let rawText: string | undefined;
-      try {
-        rawText = await runWithTimeout(timeoutMs, (signal) =>
-          generate({
-            model: candidateModel,
-            systemInstruction,
-            userPrompt: prompt,
-            signal,
-          })
-        );
-      } catch (err) {
-        const classified = classifyProviderError(err);
-        lastError = classified;
-        const canRetry =
-          classified.kind === "service_unavailable" && attempt < attempts - 1;
-        const canFailover =
-          (classified.kind === "service_unavailable" ||
-            classified.kind === "model_unavailable" ||
-            classified.kind === "timeout") &&
-          modelIndex < models.length - 1;
-
-        if (canRetry) {
-          const delay = retryDelayMs * 2 ** attempt;
-          console.warn("[MindTrace Gemini] Transient provider failure; retrying", {
-            model: candidateModel,
-            attempt: attempt + 1,
-            delayMs: delay,
-            kind: classified.kind,
-            statusCode: classified.statusCode ?? null,
-            message: classified.diagnosticMessage,
-          });
-          await waitMs(delay);
-          continue;
-        }
-        if (canFailover) {
-          console.warn("[MindTrace Gemini] Switching to verified fallback model", {
-            model: candidateModel,
-            fallbackModel,
-            kind: classified.kind,
-            statusCode: classified.statusCode ?? null,
-          });
-          break;
-        }
-        throw classified;
-      }
-
-      if (!rawText || rawText.trim().length === 0) {
-        lastError = new GeminiProviderError(
-          "invalid_json",
-          "Model returned an empty response."
-        );
-        if (!repairAttempted) {
-          repairAttempted = true;
-          continue;
-        }
-        break;
-      }
-
-      try {
-        const evaluation = parseAndValidateModelJson(rawText);
-        return { evaluation, model: candidateModel };
-      } catch (err) {
-        lastError = classifyProviderError(err);
-        if (!repairAttempted) {
-          repairAttempted = true;
-          console.warn("[MindTrace Gemini] Invalid structured JSON; retrying", {
-            model: candidateModel,
-            kind: lastError.kind,
-            message: lastError.diagnosticMessage,
-          });
-          continue;
-        }
-        break;
-      }
+  while (providerCalls < MAX_PROVIDER_CALLS && modelIndex < models.length) {
+    const remaining = deadline - now();
+    if (remaining < MIN_ATTEMPT_BUDGET_MS) {
+      throw new GeminiProviderError("timeout", "Gemini provider deadline exhausted.");
     }
 
-    if (
-      modelIndex === models.length - 1 ||
-      (lastError?.kind !== "service_unavailable" &&
-        lastError?.kind !== "model_unavailable" &&
-        lastError?.kind !== "invalid_json")
-    ) {
-      throw lastError ?? new GeminiProviderError("provider_error", "Gemini request failed.");
+    const candidateModel = models[modelIndex];
+    const prompt = repairPrompt
+      ? `${baseUserPrompt}\n\nReturn only a strictly valid JSON object matching the required schema.`
+      : baseUserPrompt;
+    providerCalls += 1;
+    try {
+      const rawText = await runWithTimeout(
+        Math.min(attemptTimeoutMs, remaining),
+        (signal) => generate({ model: candidateModel, systemInstruction, userPrompt: prompt, signal })
+      );
+      if (!rawText?.trim()) {
+        throw new GeminiProviderError("invalid_json", "Model returned an empty response.");
+      }
+      const evaluation = parseAndValidateModelJson(rawText);
+      return { evaluation, model: candidateModel, providerCalls, retries, failovers };
+    } catch (err) {
+      lastError = classifyProviderError(err);
+      const isPrimary = modelIndex === 0;
+      const mayRetry = isPrimary && !retryPrimary && isRetryablePrimaryError(lastError);
+      if (mayRetry) {
+        const delay = retryDelay(retryDelayMs, retries, random);
+        const budget = deadline - now();
+        if (budget >= delay + MIN_ATTEMPT_BUDGET_MS && providerCalls < MAX_PROVIDER_CALLS) {
+          retries += 1;
+          await sleep(delay);
+          if (deadline - now() >= MIN_ATTEMPT_BUDGET_MS) {
+            retryPrimary = true;
+            continue;
+          }
+        }
+      }
+
+      if (isPrimary && models.length > 1 && mayUseAlternative(lastError) && providerCalls < MAX_PROVIDER_CALLS) {
+        if (deadline - now() >= MIN_ATTEMPT_BUDGET_MS) {
+          modelIndex = 1;
+          failovers += 1;
+          repairPrompt = lastError.kind === "invalid_json";
+          continue;
+        }
+      }
+
+      if (deadline - now() < MIN_ATTEMPT_BUDGET_MS) {
+        throw new GeminiProviderError("timeout", "Gemini provider deadline exhausted.");
+      }
+      throw lastError;
     }
   }
 

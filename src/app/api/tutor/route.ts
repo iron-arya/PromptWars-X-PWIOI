@@ -6,6 +6,7 @@ import {
   getConfiguredGeminiModel,
   isGeminiConfigured,
   type GenerateRawFn,
+  type GeminiHttpTransport,
 } from "@/lib/gemini-service";
 import { classifyInputIntent } from "@/lib/intent-guards";
 import { TutorApiRequestSchema } from "@/lib/schemas";
@@ -19,7 +20,12 @@ const MAX_REQUEST_BYTES = 32_768;
 
 export async function handleTutorPost(
   rawBodyText: string,
-  options?: { generateRaw?: GenerateRawFn; timeoutMs?: number }
+  options?: {
+    generateRaw?: GenerateRawFn;
+    transport?: GeminiHttpTransport;
+    timeoutMs?: number;
+    totalTimeoutMs?: number;
+  }
 ): Promise<{ status: number; body: TutorApiResponse | { error: string } }> {
   if (Buffer.byteLength(rawBodyText, "utf8") > MAX_REQUEST_BYTES) {
     return {
@@ -51,7 +57,9 @@ export async function handleTutorPost(
 
   const { action, message = "", state } = parsed.data;
   const model = getConfiguredGeminiModel();
-  const configured = options?.generateRaw ? true : isGeminiConfigured();
+  const configured = Boolean(
+    options?.generateRaw || options?.transport || isGeminiConfigured()
+  );
 
   if (state.runStatus === "completed" || state.turnCount >= MAX_LEARNER_TURNS) {
     return {
@@ -157,7 +165,9 @@ export async function handleTutorPost(
       state,
       learnerMessage: message,
       generateRaw: options?.generateRaw,
+      transport: options?.transport,
       timeoutMs: options?.timeoutMs,
+      totalTimeoutMs: options?.totalTimeoutMs,
     });
 
     // Protect a complete, verifiable reference trace from a mistaken model hint.
